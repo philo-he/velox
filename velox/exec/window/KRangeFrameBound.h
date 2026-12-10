@@ -52,39 +52,25 @@ class KRangeFrameBound {
     flags.ascending = sortOrder.isAscending();
     flags.nullsFirst = sortOrder.isNullsFirst();
 
+    // Only floating-point frame values need the NaN checks.
+    const auto computeAs = [&]<typename T>() {
+      computeTyped<T>(
+          rows,
+          isStartBound,
+          flags,
+          frameColumn,
+          startRow,
+          numRows,
+          rawPeerBounds,
+          rawFrameBounds,
+          validFrames);
+    };
     if (frameType->isReal()) {
-      computeTyped<float>(
-          rows,
-          isStartBound,
-          flags,
-          frameColumn,
-          startRow,
-          numRows,
-          rawPeerBounds,
-          rawFrameBounds,
-          validFrames);
+      computeAs.template operator()<float>();
     } else if (frameType->isDouble()) {
-      computeTyped<double>(
-          rows,
-          isStartBound,
-          flags,
-          frameColumn,
-          startRow,
-          numRows,
-          rawPeerBounds,
-          rawFrameBounds,
-          validFrames);
+      computeAs.template operator()<double>();
     } else {
-      computeTyped<void>(
-          rows,
-          isStartBound,
-          flags,
-          frameColumn,
-          startRow,
-          numRows,
-          rawPeerBounds,
-          rawFrameBounds,
-          validFrames);
+      computeAs.template operator()<void>();
     }
   }
 

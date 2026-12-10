@@ -327,9 +327,18 @@ TEST_F(VectorWindowPartitionTest, computesKRangeFrameBoundsAcrossBlocks) {
   EXPECT_TRUE(validFrames.isAllSelected());
 }
 
-// Keys with many peers across blocks, and a bound column whose values go
-// backward and fall on either side of the current row. The bounds are computed
-// in consecutive calls, as for consecutive output batches.
+// Keys with several peers across blocks, and a bound column whose values go
+// backward and fall on either side of the current row:
+//
+//   Row          0  1  2  3  4  5  6  7  8  9 10 11
+//   Key          1  1  1  1  2  2  2  4  4  4  5  5
+//   Bound        0  3  1  5  4  0  2  6  1  3  9 -1
+//   Start bound  0  7  0 10  7  0  4 13  0  7 13  0
+//   End bound   -1  6  3 13  9 -1  6 13  3  6 13 -1
+//
+// A start bound is the first row whose key is at or after the bound value, and
+// an end bound is the last row whose key is at or before it. -1 and 13
+// (partition end + 1) mean the bound value is before or after every key.
 TEST_F(
     VectorWindowPartitionTest,
     computesKRangeFrameBoundsForUnorderedBoundsAndManyPeers) {
@@ -358,41 +367,42 @@ TEST_F(
   partition.addRows(thirdBlock, 0, thirdBlock->size());
 
   constexpr vector_size_t kNumRows = 12;
+  constexpr vector_size_t kPastEnd = kNumRows + 1;
   std::vector<vector_size_t> peerStarts(kNumRows);
   std::vector<vector_size_t> peerEnds(kNumRows);
   partition.computePeerBuffers(
       0, kNumRows, 0, 0, peerStarts.data(), peerEnds.data());
 
+  // Computes the bounds of rows [0, 5), [5, 8) and [8, 12) in turn, as for
+  // output batches, so that each call starts its search at its first row.
+  const std::vector<vector_size_t> batchStarts{0, 5, 8, kNumRows};
+  SelectivityVector validFrames(kNumRows, true);
   const auto computeFrameBounds = [&](bool isStartBound) {
     const auto& peerBounds = isStartBound ? peerStarts : peerEnds;
     std::vector<vector_size_t> frameBounds(kNumRows);
-    SelectivityVector validFrames(kNumRows, true);
-    for (const auto& [start, end] :
-         std::vector<std::pair<vector_size_t, vector_size_t>>{
-             {0, 5}, {5, 8}, {8, kNumRows}}) {
+    for (size_t i = 0; i + 1 < batchStarts.size(); ++i) {
+      const auto start = batchStarts[i];
       partition.computeKRangeFrameBounds(
           isStartBound,
           1,
           start,
-          end - start,
+          batchStarts[i + 1] - start,
           peerBounds.data() + start,
           frameBounds.data() + start,
           validFrames);
     }
-    EXPECT_TRUE(validFrames.isAllSelected());
     return frameBounds;
   };
 
-  // The first row whose key is at or after the bound, or 13 (partition end + 1)
-  // if there is none.
   EXPECT_THAT(
       computeFrameBounds(true),
-      ::testing::ElementsAre(0, 7, 0, 10, 7, 0, 4, 13, 0, 7, 13, 0));
-  // The last row whose key is at or before the bound, -1 if there is none, or
-  // 13 if every key is.
+      ::testing::ElementsAre(
+          0, 7, 0, 10, 7, 0, 4, kPastEnd, 0, 7, kPastEnd, 0));
   EXPECT_THAT(
       computeFrameBounds(false),
-      ::testing::ElementsAre(-1, 6, 3, 13, 9, -1, 6, 13, 3, 6, 13, -1));
+      ::testing::ElementsAre(
+          -1, 6, 3, kPastEnd, 9, -1, 6, kPastEnd, 3, 6, kPastEnd, -1));
+  EXPECT_TRUE(validFrames.isAllSelected());
 }
 
 } // namespace

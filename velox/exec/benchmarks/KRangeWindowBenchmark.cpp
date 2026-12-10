@@ -14,19 +14,16 @@
  * limitations under the License.
  */
 
+#include <fmt/format.h>
 #include <folly/Benchmark.h>
 #include <folly/Random.h>
 #include <folly/init/Init.h>
 
+#include <random>
+
 #include "velox/common/memory/Memory.h"
-#include "velox/exec/Cursor.h"
-#include "velox/exec/OperatorType.h"
+#include "velox/exec/benchmarks/WindowBenchmarkBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
-#include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
-#include "velox/functions/prestosql/registration/RegistrationFunctions.h"
-#include "velox/functions/prestosql/window/WindowFunctionsRegistration.h"
-#include "velox/parse/TypeResolver.h"
-#include "velox/vector/tests/utils/VectorTestBase.h"
 
 DEFINE_int64(
     krange_rows,
@@ -38,69 +35,85 @@ DEFINE_double(
     "Fraction of rows whose ORDER BY key is null.");
 
 using namespace facebook::velox;
-using namespace facebook::velox::exec;
-using namespace facebook::velox::test;
-using facebook::velox::exec::test::PlanBuilder;
+using namespace facebook::velox::exec::test;
 
-// Measures Window operators with k RANGE PRECEDING / FOLLOWING frames, from
-// plan to results, in the shape of Presto plans: a project node computes the
-// bound values s - k and s + k, and the frame refers to them as columns.
-//
-// Each case varies the partition size (1P is one partition, 100P is 100) and
-// the ORDER BY keys of a partition:
-// - unique: 0, 1, 2, ... in input order.
-// - 100peers: each key on 100 consecutive rows. Keys with many peer rows
-//   exercise the end bound search the most.
-// - random: drawn uniformly from [0, partition size) in random order, so
-//   frames vary in size.
-// In every case a fraction --krange_null_ratio of keys, at random rows, is
-// null.
 namespace {
 
-constexpr int32_t kRowsPerVector = 10'000;
+// Rows per input vector.
+constexpr vector_size_t kRowsPerVector = 10'000;
+
+// k of the k RANGE frames.
 constexpr int64_t kOffset = 10;
 
-class KRangeWindowBenchmark : public VectorTestBase {
+// Number of partitions in the multi-partition cases.
+constexpr int64_t kNumPartitions = 100;
+
+// Rows per ORDER BY key in the Keys::kPeers cases.
+constexpr int64_t kRowsPerKey = 100;
+
+// The aggregated column 'v' cycles through [0, kNumValues).
+constexpr int64_t kNumValues = 97;
+
+// Seed of the random keys and nulls.
+constexpr uint32_t kSeed = 1;
+
+// ORDER BY keys of a partition.
+enum class Keys {
+  // 0, 1, 2, ... in input order.
+  kUnique,
+  // Like kUnique, but each key is on kRowsPerKey consecutive rows. Keys with
+  // many peers exercise the end bound search the most.
+  kPeers,
+  // Drawn uniformly from [0, partition size) in random order, so frames vary
+  // in size.
+  kRandom,
+};
+
+std::string keysName(Keys keys) {
+  switch (keys) {
+    case Keys::kUnique:
+      return "unique";
+    case Keys::kPeers:
+      return fmt::format("{}peers", kRowsPerKey);
+    case Keys::kRandom:
+      return "random";
+  }
+  VELOX_UNREACHABLE();
+}
+
+// Measures Window operators with k RANGE PRECEDING / FOLLOWING frames in the
+// shape of Presto plans: a project node computes the bound values s - k and
+// s + k, and the frame refers to them as columns.
+class KRangeWindowBenchmark : public WindowBenchmarkBase {
  public:
+  // Adds the cases for one partition and for kNumPartitions partitions, each
+  // with every kind of Keys. A fraction --krange_null_ratio of the keys, at
+  // random rows, is null.
   void addBenchmarks() {
     const auto numRows = FLAGS_krange_rows;
+    VELOX_CHECK_GE(
+        numRows,
+        kNumPartitions,
+        "--krange_rows must be at least the number of partitions");
     for (const auto& [partitionName, rowsPerPartition] :
          std::vector<std::pair<std::string, int64_t>>{
-             {"1P", numRows}, {"100P", numRows / 100}}) {
-      for (const auto keys : {Keys::kUnique, Keys::k100Peers, Keys::kRandom}) {
+             {"1P", numRows},
+             {fmt::format("{}P", kNumPartitions), numRows / kNumPartitions}}) {
+      for (const auto keys : {Keys::kUnique, Keys::kPeers, Keys::kRandom}) {
         addCases(
             fmt::format("{}_{}", partitionName, keysName(keys)),
-            makeData(numRows, rowsPerPartition, keys));
+            makeData(numRows, rowsPerPartition, keys),
+            numRows);
       }
     }
   }
 
  private:
-  struct TestCase {
-    std::vector<RowVectorPtr> data;
-    core::PlanNodePtr plan;
-    int64_t numRows;
-  };
-
-  enum class Keys { kUnique, k100Peers, kRandom };
-
-  static std::string keysName(Keys keys) {
-    switch (keys) {
-      case Keys::kUnique:
-        return "unique";
-      case Keys::k100Peers:
-        return "100peers";
-      case Keys::kRandom:
-        return "random";
-    }
-    VELOX_UNREACHABLE();
-  }
-
   // Makes 'numRows' rows in partitions of 'rowsPerPartition' consecutive rows,
   // with ORDER BY keys as described by 'keys'.
   std::vector<RowVectorPtr>
   makeData(int64_t numRows, int64_t rowsPerPartition, Keys keys) {
-    std::mt19937 rng(static_cast<uint32_t>(keys));
+    std::mt19937 rng(kSeed);
     std::vector<RowVectorPtr> data;
     for (int64_t offset = 0; offset < numRows; offset += kRowsPerVector) {
       const auto size = static_cast<vector_size_t>(
@@ -112,8 +125,8 @@ class KRangeWindowBenchmark : public VectorTestBase {
           case Keys::kUnique:
             keyValues[row] = position;
             break;
-          case Keys::k100Peers:
-            keyValues[row] = position / 100;
+          case Keys::kPeers:
+            keyValues[row] = position / kRowsPerKey;
             break;
           case Keys::kRandom:
             keyValues[row] = folly::Random::rand64(rowsPerPartition, rng);
@@ -128,15 +141,23 @@ class KRangeWindowBenchmark : public VectorTestBase {
           {
               makeFlatVector<int32_t>(
                   size,
-                  [=](auto row) { return (offset + row) / rowsPerPartition; }),
+                  [offset, rowsPerPartition](auto row) {
+                    return (offset + row) / rowsPerPartition;
+                  }),
               makeNullableFlatVector<int64_t>(keyValues),
-              makeFlatVector<int64_t>(size, [](auto row) { return row % 97; }),
+              makeFlatVector<int64_t>(
+                  size, [](auto row) { return row % kNumValues; }),
           }));
     }
     return data;
   }
 
-  void addCases(const std::string& name, std::vector<RowVectorPtr> data) {
+  // Adds a benchmark of first_value() and sum() for each frame shape over
+  // 'data', which has 'numRows' rows.
+  void addCases(
+      const std::string& name,
+      const std::vector<RowVectorPtr>& data,
+      int64_t numRows) {
     struct Frame {
       std::string name;
       std::string start;
@@ -159,7 +180,8 @@ class KRangeWindowBenchmark : public VectorTestBase {
         {"first", "first_value"}, {"sum", "sum"}};
     for (const auto& [functionName, function] : functions) {
       for (const auto& frame : frames) {
-        auto plan =
+        addBenchmark(
+            fmt::format("{}_{}_{}", functionName, name, frame.name),
             PlanBuilder()
                 .values(data)
                 .project(projections)
@@ -168,97 +190,20 @@ class KRangeWindowBenchmark : public VectorTestBase {
                     function,
                     frame.start,
                     frame.end)})
-                .planNode();
-        addBenchmark(
-            fmt::format("{}_{}_{}", functionName, name, frame.name),
-            data,
-            std::move(plan));
+                .planNode(),
+            numRows);
       }
     }
   }
-
-  void addBenchmark(
-      const std::string& name,
-      const std::vector<RowVectorPtr>& data,
-      core::PlanNodePtr plan) {
-    auto testCase = std::make_unique<TestCase>();
-    testCase->data = data;
-    testCase->numRows = 0;
-    for (const auto& vector : data) {
-      testCase->numRows += vector->size();
-    }
-    testCase->plan = std::move(plan);
-
-    const auto* test = testCase.get();
-    folly::addBenchmark(
-        __FILE__,
-        name,
-        [this, test](folly::UserCounters& counters, unsigned iterations) {
-          CpuWallTiming windowTiming;
-          uint64_t numResultRows = 0;
-          for (auto i = 0; i < iterations; ++i) {
-            numResultRows += runOnce(*test, windowTiming);
-          }
-
-          BENCHMARK_SUSPEND {
-            counters["windowCpu"] = folly::UserMetric(
-                static_cast<double>(windowTiming.cpuNanos) / iterations / 1e9,
-                folly::UserMetric::Type::TIME);
-            folly::doNotOptimizeAway(numResultRows);
-          }
-          return iterations;
-        });
-
-    cases_.push_back(std::move(testCase));
-  }
-
-  uint64_t runOnce(const TestCase& test, CpuWallTiming& windowTiming) const {
-    std::unique_ptr<TaskCursor> cursor;
-    BENCHMARK_SUSPEND {
-      CursorParameters params;
-      params.planNode = test.plan;
-      params.serialExecution = true;
-      cursor = TaskCursor::create(params);
-    }
-
-    uint64_t numResultRows = 0;
-    while (cursor->moveNext()) {
-      numResultRows += cursor->current()->size();
-    }
-
-    BENCHMARK_SUSPEND {
-      VELOX_CHECK_EQ(numResultRows, test.numRows);
-      const auto stats = cursor->task()->taskStats();
-      for (const auto& pipeline : stats.pipelineStats) {
-        for (const auto& operatorStats : pipeline.operatorStats) {
-          if (operatorStats.operatorType == OperatorType::kWindow) {
-            windowTiming.add(operatorStats.addInputTiming);
-            windowTiming.add(operatorStats.finishTiming);
-            windowTiming.add(operatorStats.getOutputTiming);
-          }
-        }
-      }
-    }
-    return numResultRows;
-  }
-
-  std::vector<std::unique_ptr<TestCase>> cases_;
 };
-
-std::unique_ptr<KRangeWindowBenchmark> benchmark;
 
 } // namespace
 
 int main(int argc, char** argv) {
   folly::Init init(&argc, &argv);
   memory::MemoryManager::initialize(memory::MemoryManager::Options{});
-  parse::registerTypeResolver();
-  functions::prestosql::registerAllScalarFunctions();
-  aggregate::prestosql::registerAllAggregateFunctions();
-  window::prestosql::registerAllWindowFunctions();
-  benchmark = std::make_unique<KRangeWindowBenchmark>();
-  benchmark->addBenchmarks();
+  KRangeWindowBenchmark benchmark;
+  benchmark.addBenchmarks();
   folly::runBenchmarks();
-  benchmark.reset();
   return 0;
 }
