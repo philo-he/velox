@@ -296,39 +296,8 @@ TEST_F(VectorWindowPartitionTest, computesKRangeFrameBoundsForNullOrderValues) {
   EXPECT_TRUE(validFrames.isAllSelected());
 }
 
-TEST_F(VectorWindowPartitionTest, computesKRangeFrameBoundsAcrossBlocks) {
-  auto firstBlock = makeRowVector(
-      {"s", "bound"},
-      {
-          makeFlatVector<int32_t>({1, 1}),
-          makeFlatVector<int32_t>({1, 1}),
-      });
-  auto secondBlock = makeRowVector(
-      {"s", "bound"},
-      {
-          makeFlatVector<int32_t>({2, 3}),
-          makeFlatVector<int32_t>({2, 3}),
-      });
-
-  auto partition = makePartition({0, 1}, {{0, core::SortOrder{true, true}}});
-  partition.addRows(firstBlock, 0, firstBlock->size());
-  partition.addRows(secondBlock, 0, secondBlock->size());
-
-  std::vector<vector_size_t> peerStarts(4);
-  std::vector<vector_size_t> peerEnds(4);
-  partition.computePeerBuffers(0, 4, 0, 0, peerStarts.data(), peerEnds.data());
-
-  std::vector<vector_size_t> frameBounds(4);
-  SelectivityVector validFrames(4, true);
-  partition.computeKRangeFrameBounds(
-      true, 1, 0, 4, peerStarts.data(), frameBounds.data(), validFrames);
-
-  EXPECT_THAT(frameBounds, ::testing::ElementsAre(0, 0, 2, 3));
-  EXPECT_TRUE(validFrames.isAllSelected());
-}
-
-// Keys with several peers across blocks, and a bound column whose values go
-// backward and fall on either side of the current row:
+// Keys with several peers spread across blocks, and a bound column whose
+// values go backward and fall on either side of the current row:
 //
 //   Row          0  1  2  3  4  5  6  7  8  9 10 11
 //   Key          1  1  1  1  2  2  2  4  4  4  5  5
@@ -339,9 +308,7 @@ TEST_F(VectorWindowPartitionTest, computesKRangeFrameBoundsAcrossBlocks) {
 // A start bound is the first row whose key is at or after the bound value, and
 // an end bound is the last row whose key is at or before it. -1 and 13
 // (partition end + 1) mean the bound value is before or after every key.
-TEST_F(
-    VectorWindowPartitionTest,
-    computesKRangeFrameBoundsForUnorderedBoundsAndManyPeers) {
+TEST_F(VectorWindowPartitionTest, computesKRangeFrameBoundsAcrossBlocks) {
   auto firstBlock = makeRowVector(
       {"s", "bound"},
       {
