@@ -152,7 +152,7 @@ class KRangeFrameBound {
 
       const auto compareResult =
           rows.compareFrameValue(currentRow, currentRow, frameColumn, flags);
-      if (compareResult.has_value() && compareResult.value() == 0) {
+      if (compareResult.value() == 0) {
         rawFrameBounds[i] = rawPeerBounds[i];
         continue;
       }
